@@ -6,17 +6,17 @@ export const sdk = {
   lan: [{ address: { address: '192.168.5.10' }, prefixLength: 24 }],
   udp: [], ws: [], http: [],
   remote: { ip: '192.168.5.20', port: 48082, kind: 'lan' },
-  ice: [],
+  ice: [], request: undefined,
   avc: { output: 0, submitted: 0 },
   jpegSize: { width: 640, height: 360 }
 };
 
 class UDP extends EventEmitter {
   sent = [];
-  async bind() {}
+  async bind(address) { this.bound = address; }
   async setExtraOptions() {}
-  async getLocalAddress() { return { port: 49200 }; }
-  async send(value) { this.sent.push(value); }
+  async getLocalAddress() { return { port: 49199 + this.bound.family }; }
+  async send(value) { this.sent.push(value); await this.onSend?.(value); }
   async close() { this.closed = true; }
   receive(bytes, address, port) {
     this.emit('message', { message: Uint8Array.from(bytes).buffer, remoteInfo: { address, port } });
@@ -50,11 +50,13 @@ export const http = {
       destroy() {},
       async request(url, options) {
         sdk.http.push({ url, options });
+        const overridden = sdk.request?.(url, options);
+        if (overridden !== undefined) return overridden;
         if (url.endsWith('/ice')) return { responseCode: 200, result: JSON.stringify({ ice_servers: sdk.ice }) };
         if (!url.endsWith('/p2p/offer')) return { responseCode: 503, result: '' };
         const offer = JSON.parse(options.extraData);
         return { responseCode: 200, result: JSON.stringify({
-          t: 'p2p_answer', sid: offer.sid, cands: [sdk.remote]
+          t: 'p2p_answer', sid: offer.sid, cands: Array.isArray(sdk.remote) ? sdk.remote : [sdk.remote]
         }) };
       }
     };

@@ -69,7 +69,7 @@ export class Session {
   private jpegBase: boolean = false;
   private avcStarted: boolean = false;
   private avcOut: number = 0;
-  private avcSubmitted: number = 0;
+  private avcInFlight: number[] = [];
   private avcTime: number = 0;
   private painted: boolean = false;
   private keys: Set<number> = new Set();
@@ -150,6 +150,7 @@ export class Session {
       let transport: Transport;
       const events: TransportEvents = {
         frame: frame => { if (this.transport === transport) this.onFrame(frame); },
+        reset: () => { if (this.transport === transport) this.resetReference(false); },
         failed: () => { if (this.transport === transport) this.next(); }
       };
       try {
@@ -181,6 +182,9 @@ export class Session {
     const transport = this.transport;
     if (!transport) return;
     const now = clock();
+    // Observe decoder output before a route can time out or switch candidates.
+    if (this.state.avc) this.decodeAvc(now);
+    if (this.transport !== transport) return;
     if ((!this.painted && now >= this.deadline) || (this.painted && now - this.lastPicture >= VIDEO_LOSS_MS)) {
       this.next();
       return;
@@ -189,8 +193,6 @@ export class Session {
     if (this.transport !== transport) return;
     if (this.order.expire(now)) this.resetReference();
     if (this.order.waiting) transport.keyframe();
-    if (this.state.avc) this.decodeAvc(now);
-    if (this.transport !== transport) return;
     if (this.painted && transport.ready() && this.state.phase !== 'live') this.publish('live', transport.label(), '');
   }
 
@@ -213,7 +215,7 @@ export class Session {
       if (next.flags === KEY) this.pending = [];
       this.pending.push(next);
     }
-    if (this.pending.length > (frame.avc ? DECODER_QUEUE_LIMIT : JPEG_QUEUE_LIMIT)) {
+    if (!frame.avc && this.pending.length > JPEG_QUEUE_LIMIT) {
       this.resetReference();
       this.transport?.keyframe();
       return;
@@ -241,22 +243,36 @@ export class Session {
     if (this.avcStarted) decoder.stop();
     this.avcStarted = false;
     this.avcOut = 0;
-    this.avcSubmitted = 0;
+    this.avcInFlight = [];
   }
 
   private decodeAvc(now: number): void {
-    if (!this.surface) return;
+    let lateOutput = false;
     if (this.avcStarted) {
       const output = decoder.rendered();
       if (output < 0) {
         this.next();
         return;
       }
-      if (output !== this.avcOut) {
+      if (output > this.avcOut) {
+        // The host encodes without B frames, so output consumes input timestamps in order.
+        const rendered = this.avcInFlight.splice(0, output - this.avcOut);
         this.avcOut = output;
-        this.notePicture();
+        if (rendered.some(receivedAt => now - receivedAt < FRAME_AGE_MS)) this.notePicture();
+        else if (rendered.length > 0) lateOutput = true;
       }
     }
+    if (lateOutput || this.pending.length + this.avcInFlight.length > DECODER_QUEUE_LIMIT ||
+      this.avcInFlight.some(receivedAt => now - receivedAt >= FRAME_AGE_MS)) {
+      // Restart from the newest available reference instead of draining stale frames.
+      if (this.pending[0]?.flags === KEY) this.stopAvc();
+      else {
+        this.resetReference();
+        this.transport?.keyframe();
+        return;
+      }
+    }
+    if (!this.surface) return;
     while (this.pending.length > 0) {
       const frame = this.pending[0];
       if (now - frame.receivedAt > FRAME_AGE_MS) {
@@ -278,7 +294,6 @@ export class Session {
         this.avcTime = clock();
         this.updateSize(frame);
       }
-      if (this.avcSubmitted - this.avcOut >= DECODER_QUEUE_LIMIT) break;
       const status = decoder.submit(frame.bytes.buffer, frame.bytes.byteOffset + FRAME_HEADER,
         frame.bytes.length - FRAME_HEADER, frame.flags === KEY, Math.max(1, Math.round((now - this.avcTime) * 1000)));
       if (status < 0) {
@@ -286,7 +301,7 @@ export class Session {
         return;
       }
       if (status === 0) break;
-      ++this.avcSubmitted;
+      this.avcInFlight.push(frame.receivedAt);
       this.updateCursor(frame.cursor);
       this.pending.shift();
     }
@@ -344,6 +359,7 @@ export class Session {
     this.lastPicture = clock();
     this.painted = true;
     const transport = this.transport;
+    transport?.confirmPicture();
     if (transport && transport.ready() && this.state.phase !== 'live') this.publish('live', transport.label(), '');
   }
 

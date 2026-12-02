@@ -29,6 +29,22 @@ interface Answer {
   cands: Endpoint[];
 }
 
+// The host advertises global unicast only. Canonicalize for comparison with recvfrom.
+export function publicIPv6(ip: string): string {
+  if (!/^[0-9a-fA-F:]{2,39}$/.test(ip)) return '';
+  const halves = ip.split('::');
+  if (halves.length > 2) return '';
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const used = left.length + right.length;
+  if (halves.length === 1 ? used !== 8 : used >= 8) return '';
+  const existing = left.concat(right);
+  if (!existing.every(group => /^[0-9a-fA-F]{1,4}$/.test(group))) return '';
+  const words = left.concat(new Array<string>(8 - used).fill('0'), right).map(group => parseInt(group, 16));
+  if ((words[0] & 0xe000) !== 0x2000) return '';
+  return words.map(word => word.toString(16)).join(':');
+}
+
 function availableIp(ip: string): boolean {
   if (!isIPv4(ip)) return false;
   const first = Number(ip.split('.')[0]);
@@ -37,15 +53,25 @@ function availableIp(ip: string): boolean {
 
 export function candidates(json: string, sid: string, links: Link[]): Endpoint[] {
   const answer = JSON.parse(json) as Answer;
-  if (answer.t !== 'p2p_answer' || answer.sid !== sid || !Array.isArray(answer.cands)) return [];
+  if (!answer || answer.t !== 'p2p_answer' || answer.sid !== sid || !Array.isArray(answer.cands)) return [];
   const result: Endpoint[] = [];
+  const localV6 = links.map(link => publicIPv6(link.ip)).filter(ip => ip !== '');
   for (const remote of answer.cands.slice(0, 24)) {
-    if (typeof remote?.ip !== 'string' || !availableIp(remote.ip) || !validPort(remote.port)) continue;
-    const lan = isPrivateIPv4(remote.ip);
-    if (lan && !links.some(link => link.ip !== remote.ip && sameSubnet(link.ip, remote.ip, link.prefix))) continue;
-    if (result.some(item => item.ip === remote.ip && item.port === remote.port)) continue;
-    result.push({ ip: remote.ip, port: remote.port, kind: lan ? 'lan' : 'wan' });
-    if (result.length >= 12) break;
+    if (typeof remote?.ip !== 'string' || !validPort(remote.port)) continue;
+    const global = publicIPv6(remote.ip);
+    const ip = global || remote.ip;
+    let kind: string;
+    if (global) {
+      if (localV6.length === 0 || localV6.includes(global)) continue;
+      kind = 'ipv6';
+    } else {
+      if (!availableIp(ip)) continue;
+      const onLink = links.some(link => link.ip !== ip && sameSubnet(link.ip, ip, link.prefix));
+      if (isPrivateIPv4(ip) && !onLink) continue;
+      kind = onLink && remote.kind !== 'wan' ? 'lan' : 'wan';
+    }
+    if (result.some(item => item.ip === ip && item.port === remote.port)) continue;
+    result.push({ ip, port: remote.port, kind });
   }
   return result.sort((a, b) => Number(b.kind === 'lan') - Number(a.kind === 'lan'));
 }

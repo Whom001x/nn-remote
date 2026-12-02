@@ -7,7 +7,7 @@ import {
   sessionPacket, stunAddress, stunRequest, validPort
 } from './Protocol';
 import type { Endpoint, Pairing, VideoFrame } from './Protocol';
-import { candidates } from './Routes';
+import { candidates, publicIPv6 } from './Routes';
 import type { Link, Route } from './Routes';
 import { utf8 } from './PairStore';
 
@@ -17,12 +17,14 @@ export function clock(): number {
 
 export interface TransportEvents {
   frame: (frame: VideoFrame) => void;
+  reset: () => void;
   failed: () => void;
 }
 
 export interface Transport {
   start(): Promise<void>;
   tick(now: number): void;
+  confirmPicture(): void;
   send(message: string, reliable: boolean, release?: boolean): boolean;
   keyframe(): void;
   close(): Promise<void>;
@@ -34,7 +36,7 @@ export async function linksOnDefaultNetwork(): Promise<Link[]> {
   try {
     const net = await connection.getDefaultNet();
     const props = await connection.getConnectionProperties(net);
-    return props.linkAddresses.filter(link => isIPv4(link.address.address)).map((link): Link => {
+    return props.linkAddresses.filter(link => isIPv4(link.address.address) || publicIPv6(link.address.address) !== '').map((link): Link => {
       return { ip: link.address.address, prefix: link.prefixLength };
     });
   } catch (_) {
@@ -91,8 +93,11 @@ export class WebSocketTransport implements Transport {
     if (!ok[0] || !ok[1]) throw new Error('WebSocket handshake failed');
   }
 
-  tick(_now: number): void {
-    if (this.move && this.unsent === 0) {
+  tick(_now: number): void {}
+  confirmPicture(): void {}
+
+  private flushMove(): void {
+    if (this.ready() && this.move && this.unsent === 0) {
       const message = this.move;
       this.move = '';
       this.enqueue(message);
@@ -104,10 +109,11 @@ export class WebSocketTransport implements Transport {
     if (!reliable) {
       // Keep only the newest mouse position while the socket is busy.
       this.move = message;
+      this.flushMove();
       return true;
     }
-    this.move = '';
     if (this.unsent >= (release ? 56 : 40)) return false;
+    this.move = '';
     this.enqueue(message);
     return true;
   }
@@ -119,7 +125,10 @@ export class WebSocketTransport implements Transport {
       if (this.controlOpen && !await this.control.send(message)) throw new Error('WebSocket send failed');
     }).catch(() => {
       if (this.alive) this.events.failed();
-    }).finally(() => { --this.unsent; });
+    }).finally(() => {
+      --this.unsent;
+      this.flushMove();
+    });
   }
 
   keyframe(): void {
@@ -161,6 +170,47 @@ interface Offer { t: string; sid: string; cands: Endpoint[]; }
 interface RequestHeaders { 'Content-Type': string; 'X-NN-Token': string; }
 interface Probe { nonce: Uint8Array; sentAt: number; }
 
+const PROBE_INTERVAL_MS = 135;
+const PONG_FRESH_MS = 850;
+const FIRST_PICTURE_GRACE_MS = 1250;
+
+class Datagram {
+  udp: socket.UDPSocket = socket.constructUDPSocketInstance();
+  bound: boolean = false;
+  family: number;
+
+  constructor(family: number) { this.family = family; }
+}
+
+class Candidate {
+  endpoint: Endpoint;
+  source: string = '';
+  lastPong: number = -Infinity;
+  rtt: number = Infinity;
+  tried: boolean = false;
+
+  constructor(endpoint: Endpoint) { this.endpoint = endpoint; }
+}
+
+class Discovery {
+  kind: string;
+  sid: Uint8Array = random(8);
+  remote: Candidate[] = [];
+  punch: Endpoint[] = [];
+  probes: Probe[] = [];
+  lastHello: number = -Infinity;
+
+  constructor(kind: string) { this.kind = kind; }
+}
+
+function random(size: number): Uint8Array {
+  return cryptoFramework.createRandom().generateRandomSync(size).data;
+}
+
+function sameEndpoint(a: Endpoint, b: Endpoint): boolean {
+  return a.ip === b.ip && a.port === b.port;
+}
+
 class Command {
   bytes: Uint8Array;
   sequence: number;
@@ -178,27 +228,30 @@ function delay(ms: number): Promise<void> {
 }
 
 export class UdpTransport implements Transport {
-  private udp: socket.UDPSocket = socket.constructUDPSocketInstance();
+  private v4: Datagram | undefined;
+  private v6: Datagram | undefined;
   private events: TransportEvents;
   private pair: Pairing;
   private link: Link[];
   private lan: string[];
   private alive: boolean = true;
-  private bound: boolean = false;
   private closing: boolean = false;
+  private confirmed: boolean = false;
   private tag: Uint8Array = new Uint8Array(0);
-  private sid: Uint8Array = cryptoFramework.createRandom().generateRandomSync(8).data;
+  private sid: Uint8Array = new Uint8Array(0);
   private requests: Set<http.HttpRequest> = new Set();
   private transaction: Uint8Array = new Uint8Array(0);
   private stunServers: Endpoint[] = [];
   private stunResult: Endpoint | undefined;
+  private local: Discovery = new Discovery('lan');
+  private ipv6: Discovery = new Discovery('ipv6');
+  private wan: Discovery = new Discovery('wan');
+  private groups: Discovery[] = [this.local, this.ipv6, this.wan];
   private probes: Probe[] = [];
-  private remote: Endpoint[] = [];
-  private incomingPunch: Endpoint[] = [];
-  private peer: Endpoint | undefined;
+  private active: Candidate | undefined;
+  private firstPictureBy: number = 0;
   private lastHello: number = -Infinity;
   private lastPong: number = -Infinity;
-  private gotVideo: boolean = false;
   private lastKeyRequest: number = -Infinity;
   private rtt: number = 35;
   private minRtt: number = 0;
@@ -210,6 +263,7 @@ export class UdpTransport implements Transport {
   private sequence: number = 0;
   private commands: Command[] = [];
   private move: string = '';
+  private moveSending: boolean = false;
 
   constructor(pair: Pairing, links: Link[], lan: string[], events: TransportEvents) {
     this.pair = pair;
@@ -222,50 +276,91 @@ export class UdpTransport implements Transport {
     const md = cryptoFramework.createMd('SHA256');
     await md.update({ data: utf8('nnp2:' + this.pair.token) });
     this.tag = (await md.digest()).data.slice(0, 8);
-    if (!this.alive) return;
-    this.udp.on('message', value => this.receive(new Uint8Array(value.message), value.remoteInfo));
-    this.udp.on('error', () => {}); // A single unreachable candidate must not tear down the others.
-    await this.udp.bind({ address: '0.0.0.0', family: 1, port: 0 });
-    if (!this.alive) {
-      await this.udp.close().catch(() => {});
-      return;
+    if (!this.discovering()) return;
+    const relay = this.pair.relay ? this.pair.relay + '/nn/api' : '';
+    await Promise.all([this.gatherIPv4(relay), this.gatherIPv6(relay)]);
+    if (this.discovering() && !this.groups.some(group => group.remote.length > 0)) {
+      throw new Error('No UDP P2P candidates');
     }
-    this.bound = true;
-    await this.udp.setExtraOptions({ receiveBufferSize: 1024 * 1024 }).catch(() => {});
-    const port = (await this.udp.getLocalAddress()).port;
-    if (port === undefined || !validPort(port) || !this.alive) return;
-    const relayApi = this.pair.relay ? this.pair.relay + '/nn/api' : '';
+  }
+
+  private discovering(): boolean { return this.alive && !this.closing && !this.confirmed; }
+
+  private async bind(family: number): Promise<number> {
+    let channel: Datagram | undefined;
+    try {
+      channel = new Datagram(family);
+      if (family === 1) this.v4 = channel;
+      else this.v6 = channel;
+      channel.udp.on('message', value => this.receive(new Uint8Array(value.message), value.remoteInfo, family));
+      channel.udp.on('error', () => {}); // Unreachable addresses do not cancel the other candidates.
+      await channel.udp.bind({ address: family === 1 ? '0.0.0.0' : '::', family, port: 0 });
+      channel.bound = true;
+      if (!this.discovering()) {
+        await this.closeSocket(channel);
+        return 0;
+      }
+      await channel.udp.setExtraOptions({ receiveBufferSize: 1024 * 1024 }).catch(() => {});
+      const port = (await channel.udp.getLocalAddress()).port;
+      return port !== undefined && validPort(port) && this.discovering() ? port : 0;
+    } catch (_) {
+      await this.closeSocket(channel);
+      return 0;
+    }
+  }
+
+  private async gatherIPv4(relay: string): Promise<void> {
+    if (!relay && this.lan.length === 0) return;
+    const port = await this.bind(1);
+    if (!port || !this.discovering()) return;
     const local = this.link.filter(link => this.lan.some(ip => ip !== link.ip &&
       sameSubnet(link.ip, ip, link.prefix))).slice(0, 4).map((link): Endpoint => {
       return { ip: link.ip, port, kind: 'lan' };
     });
-    if (this.lan.length > 0) {
-      // Start the local offer without depending on public DNS, TLS or STUN.
-      const offered = await Promise.all(this.lan.map(ip => this.offer(`http://${ip}:${this.pair.port}/api`, local)));
-      if (offered.some(ok => ok)) await delay(240);
-      if (!this.alive || this.peer) return;
-    }
-    if (relayApi) {
-      const stun = await this.probeStun(relayApi);
-      if (!this.alive || this.peer) return;
-      if (stun) await this.offer(relayApi, local.concat([stun]));
-    }
-    if (this.alive && this.remote.length === 0) throw new Error('No IPv4 P2P candidates');
+    const signaling = this.lan.map(ip => this.offer(this.local, 'http://' + ip + ':' + this.pair.port + '/api', local));
+    if (relay) signaling.push(this.gatherWan(relay));
+    await Promise.all(signaling);
   }
 
-  private async offer(base: string, local: Endpoint[]): Promise<boolean> {
+  private async gatherWan(relay: string): Promise<void> {
+    const stun = await this.probeStun(relay);
+    // A client-side STUN failure does not rule out initiating UDP to the host's public mapping.
+    if (this.discovering()) await this.offer(this.wan, relay, stun ? [stun] : []);
+  }
+
+  private async gatherIPv6(relay: string): Promise<void> {
+    if (!relay) return;
+    const addresses = Array.from(new Set(this.link.map(link => publicIPv6(link.ip)).filter(ip => ip !== ''))).slice(0, 4);
+    if (addresses.length === 0) return;
+    const port = await this.bind(2);
+    if (!port || !this.discovering()) return;
+    await this.offer(this.ipv6, relay, addresses.map((ip): Endpoint => ({ ip, port, kind: 'ipv6' })));
+  }
+
+  private async offer(group: Discovery, base: string, local: Endpoint[]): Promise<void> {
     try {
-      const offer: Offer = { t: 'p2p_offer', sid: hex(this.sid), cands: local };
+      const offer: Offer = { t: 'p2p_offer', sid: hex(group.sid), cands: local };
       const reply = await this.request(base + '/p2p/offer', JSON.stringify(offer));
-      if (!this.alive || this.peer) return false;
+      if (!this.discovering()) return;
       for (const answer of candidates(reply, offer.sid, this.link)) {
-        if (this.remote.length >= 16) break;
-        if (!this.remote.some(ep => ep.ip === answer.ip && ep.port === answer.port)) this.remote.push(answer);
+        if (answer.kind !== group.kind) continue;
+        if (group.remote.length >= 12) break;
+        this.addCandidate(group, answer);
       }
-      if (this.remote.length > 0) this.ping(clock());
-      return this.remote.length > 0;
-    } catch (_) {
-      return false;
+      this.learnPunches(group);
+      if (group.lastHello === -Infinity) this.probe(group, clock());
+    } catch (_) { /* The other offers can still succeed. */ }
+  }
+
+  private addCandidate(group: Discovery, ep: Endpoint): void {
+    if (!group.remote.some(path => sameEndpoint(path.endpoint, ep))) group.remote.push(new Candidate(ep));
+  }
+
+  private learnPunches(group: Discovery): void {
+    for (const ep of group.punch) {
+      if (group.remote.length >= 16) break;
+      // Only extend a port on an IP from the authenticated IPv4 WAN offer.
+      if (group.remote.some(path => path.endpoint.ip === ep.ip)) this.addCandidate(group, ep);
     }
   }
 
@@ -307,11 +402,11 @@ export class UdpTransport implements Transport {
         }
       }
     } catch (_) { /* Use the repository's default STUN endpoint on the paired relay. */ }
-    if (!target.host || !this.alive) return undefined;
+    if (!target.host || !this.discovering()) return undefined;
     try {
       const addresses = await Promise.race([connection.getAddressesByName(target.host),
         new Promise<connection.NetAddress[]>(resolve => { setTimeout(() => resolve([]), 600); })]);
-      if (!this.alive) return undefined;
+      if (!this.discovering()) return undefined;
       this.stunServers = addresses.filter(address => isIPv4(address.address)).slice(0, 3).map((address): Endpoint => {
         return { ip: address.address, port: target.port, kind: 'stun' };
       });
@@ -319,7 +414,7 @@ export class UdpTransport implements Transport {
       this.transaction = cryptoFramework.createRandom().generateRandomSync(12).data;
       const pkt = stunRequest(this.transaction);
       this.stunServers.forEach(ep => this.sendTo(pkt, ep));
-      for (let i = 0; i < 8 && this.alive && !this.stunResult; ++i) {
+      for (let i = 0; i < 8 && this.discovering() && !this.stunResult; ++i) {
         await delay(55);
         if (i === 2 && !this.stunResult) this.stunServers.forEach(ep => this.sendTo(pkt, ep));
       }
@@ -331,91 +426,171 @@ export class UdpTransport implements Transport {
     }
   }
 
-  private receive(data: Uint8Array, from: socket.SocketRemoteInfo): void {
+  private receive(data: Uint8Array, from: socket.SocketRemoteInfo, family: number): void {
     if (!this.alive || !validPort(from.port)) return;
+    const peer = this.active?.endpoint;
+    const source = from.address;
+    // A confirmed source address is usually unchanged; avoid reparsing it for each video fragment.
+    const ip = family === 1 ? source : (peer && source === this.active?.source ? peer.ip : publicIPv6(source));
+    if (!ip) return;
     const now = clock();
     const type = packetType(data);
-    if (type === 0 && this.stunServers.some(ep => ep.ip === from.address && ep.port === from.port)) {
+    if (type === 0 && this.stunServers.some(ep => ep.ip === ip && ep.port === from.port)) {
       this.stunResult = stunAddress(data, this.transaction) ?? this.stunResult;
       return;
     }
-    const samePeer = this.peer?.ip === from.address && this.peer.port === from.port;
-    if (!this.closing && !this.peer && type === PUNCH && data.length === 16 &&
-      bytesEqual(data.subarray(8), this.sid) && isIPv4(from.address) && this.incomingPunch.length < 20 &&
-      !this.incomingPunch.some(ep => ep.ip === from.address && ep.port === from.port)) {
-      // Accept a different NAT-mapped port only for the IP advertised by the authenticated offer response.
-      this.incomingPunch.push({ ip: from.address, port: from.port, kind: 'wan' });
-    } else if (!this.closing && type === PONG) {
-      const probed = this.probes.find(probe => matchesPong(data, probe.nonce, this.sid));
-      const exact = this.remote.find(ep => ep.ip === from.address && ep.port === from.port);
-      const learned = this.incomingPunch.find(ep => ep.ip === from.address && ep.port === from.port &&
-        this.remote.some(remote => remote.ip === ep.ip && remote.kind === 'wan'));
-      if (probed && (samePeer || (!this.peer && (exact || learned)))) {
+    const samePeer = peer?.ip === ip && peer.port === from.port;
+    if (type === PONG && !this.closing) {
+      const i = samePeer ? this.probes.findIndex(p => now - p.sentAt < 2000 && matchesPong(data, p.nonce, this.sid)) : -1;
+      if (i >= 0) {
+        const sent = this.probes.splice(i, 1)[0];
         this.lastPong = now;
-        const sample = Math.max(1, now - probed.sentAt);
+        const sample = Math.max(1, now - sent.sentAt);
         this.rtt = Math.round(this.rtt * 0.70 + sample * 0.30);
-        this.minRtt = this.minRtt ? Math.min(this.minRtt, sample) : sample;
-        if (!this.peer) {
-          this.peer = exact ?? learned;
-          this.ping(now);
-        }
+        this.minRtt = Math.min(this.minRtt, sample);
+      } else if (this.discovering()) {
+        this.receiveProbe(data, ip, from, now);
       }
     } else if (samePeer && (type === FRAGMENT || type === FEC) && !this.closing) {
       const frame = this.frames.accept(data, now);
-      if (frame?.avc) {
-        this.gotVideo = true;
-        this.events.frame(frame);
-      }
+      if (frame?.avc) this.events.frame(frame);
     } else if (samePeer && this.commands.length > 0 && matchesControlAck(data, this.commands[0].sequence, this.sid)) {
       this.commands.shift();
       this.pumpCommands(now);
+      this.flushMove();
+    } else if (this.discovering() && family === 1 && type === PUNCH && data.length === 16 && isIPv4(ip) &&
+      bytesEqual(data.subarray(8), this.wan.sid) && this.wan.punch.length < 20 &&
+      !this.wan.punch.some(ep => ep.ip === ip && ep.port === from.port)) {
+      this.wan.punch.push({ ip, port: from.port, kind: 'wan' });
+      this.learnPunches(this.wan);
     }
   }
 
-  private ping(now: number): void {
-    const targets: Endpoint[] = this.peer ? [this.peer] : this.remote.concat(this.incomingPunch.filter(ep =>
-      this.remote.some(remote => remote.ip === ep.ip && remote.kind === 'wan')));
-    if (targets.length === 0) return;
-    let nonce: Uint8Array;
-    try {
-      nonce = cryptoFramework.createRandom().generateRandomSync(8).data;
-    } catch (_) {
-      this.events.failed();
+  private receiveProbe(data: Uint8Array, ip: string, from: socket.SocketRemoteInfo, now: number): void {
+    for (const group of this.groups) {
+      const path = group.remote.find(item => !item.tried && item.endpoint.ip === ip && item.endpoint.port === from.port);
+      if (!path) continue;
+      const sent = group.probes.find(probe => now - probe.sentAt < PONG_FRESH_MS && matchesPong(data, probe.nonce, group.sid));
+      if (!sent) continue;
+      path.source = from.address;
+      path.lastPong = now;
+      path.rtt = Math.max(1, now - sent.sentAt);
+      if (!this.active) {
+        try {
+          this.select(now);
+        } catch (_) {
+          this.events.failed();
+        }
+      }
       return;
     }
+  }
+
+  private probe(group: Discovery, now: number): void {
+    const targets = group.remote.filter(path => !path.tried);
+    if (targets.length === 0 || now - group.lastHello < PROBE_INTERVAL_MS) return;
+    const nonce = random(8);
+    group.lastHello = now;
+    group.probes = group.probes.filter(probe => now - probe.sentAt < PONG_FRESH_MS);
+    group.probes.push({ nonce, sentAt: now });
+    const packet = helloPacket(this.tag, group.sid, nonce, false, true, 0, 0, 0, 0);
+    targets.forEach(path => this.sendTo(packet, path.endpoint));
+  }
+
+  private select(now: number): void {
+    const previous = this.active?.endpoint;
+    if (previous && now < this.firstPictureBy) return;
+    // After a stalled path, try another family/route before a neighboring port on the same route.
+    const order = previous ? this.groups.filter(group => group.kind !== previous.kind)
+      .concat(this.groups.filter(group => group.kind === previous.kind)) : this.groups;
+    for (const group of order) {
+      const path = group.remote.filter(item => !item.tried && now - item.lastPong < PONG_FRESH_MS)
+        .sort((a, b) => a.rtt - b.rtt)[0];
+      if (!path) continue;
+      const sid = random(8);
+      if (previous) {
+        this.sendTo(sessionPacket(BYE, this.tag, this.sid), previous);
+        this.frames.reset();
+        this.events.reset();
+      }
+      path.tried = true;
+      this.active = path;
+      // Each streaming attempt gets its own SID. The host stores one endpoint and stream flag per SID.
+      this.sid = sid;
+      this.probes = [];
+      this.rtt = path.rtt;
+      this.minRtt = path.rtt;
+      this.loss = this.lost = this.parts = 0;
+      this.lastPong = now;
+      this.lastQos = now;
+      this.lastKeyRequest = -Infinity;
+      this.firstPictureBy = now + FIRST_PICTURE_GRACE_MS;
+      this.ping(now, path.endpoint);
+      return;
+    }
+  }
+
+  private ping(now: number, peer: Endpoint): void {
+    const nonce = random(8);
+    this.probes = this.probes.filter(probe => now - probe.sentAt < 2000).slice(-7);
     this.probes.push({ nonce, sentAt: now });
-    this.probes = this.probes.filter(probe => now - probe.sentAt < 2000).slice(-12);
-    const pkt = helloPacket(this.tag, this.sid, nonce, this.peer !== undefined, true, this.minRtt, this.rtt,
-      this.loss, this.frames.recovered);
-    targets.forEach(ep => this.sendTo(pkt, ep));
+    const pkt = helloPacket(this.tag, this.sid, nonce, true, true, this.minRtt, this.rtt, this.loss, this.frames.recovered);
+    this.sendTo(pkt, peer);
     this.lastHello = now;
   }
 
   tick(now: number): void {
     if (!this.alive || this.closing) return;
-    if (now - this.lastHello >= (this.peer && this.gotVideo ? 900 : 135)) this.ping(now);
-    if (!this.peer) return;
-    if (now - this.lastPong >= 3600) {
+    try {
+      if (this.discovering()) {
+        this.groups.forEach(group => this.probe(group, now));
+        this.select(now);
+      }
+      const peer = this.active?.endpoint;
+      if (!peer) return;
+      if (this.confirmed && now - this.lastPong >= 3600) {
+        this.events.failed();
+        return;
+      }
+      if (now - this.lastHello >= (this.confirmed ? 900 : 260)) this.ping(now, peer);
+      for (const request of this.frames.requests(now, this.rtt)) {
+        this.sendTo(nackPacket(this.tag, this.sid, request), peer);
+      }
+      if (now - this.lastQos >= 1000) {
+        const lost = this.frames.lostParts - this.lost;
+        const delivered = this.frames.receivedParts - this.parts;
+        this.loss = lost + delivered > 0 ? Math.round(1000 * lost / (lost + delivered)) : 0;
+        this.lost = this.frames.lostParts;
+        this.parts = this.frames.receivedParts;
+        this.lastQos = now;
+      }
+      this.pumpCommands(now);
+    } catch (_) {
       this.events.failed();
-      return;
     }
-    for (const request of this.frames.requests(now, this.rtt)) {
-      this.sendTo(nackPacket(this.tag, this.sid, request), this.peer);
+  }
+
+  private stopDiscovery(): void {
+    for (const request of this.requests) {
+      try {
+        request.destroy();
+      } catch (_) { /* A completed request may already have closed. */ }
     }
-    if (now - this.lastQos >= 1000) {
-      const lost = this.frames.lostParts - this.lost;
-      const delivered = this.frames.receivedParts - this.parts;
-      this.loss = lost + delivered > 0 ? Math.round(1000 * lost / (lost + delivered)) : 0;
-      this.lost = this.frames.lostParts;
-      this.parts = this.frames.receivedParts;
-      this.lastQos = now;
+    this.requests.clear();
+    this.stunServers = [];
+    for (const group of this.groups) {
+      const path = group.remote.find(item => item.lastPong > -Infinity);
+      if (path) this.sendTo(sessionPacket(BYE, this.tag, group.sid), path.endpoint);
+      group.remote = [];
+      group.punch = [];
+      group.probes = [];
     }
-    this.pumpCommands(now);
-    if (this.move && this.commands.length === 0) {
-      const message = this.move;
-      this.move = '';
-      this.sendTo(controlPacket(this.tag, this.sid, this.nextSequence(), false, utf8(message)), this.peer);
-    }
+  }
+
+  confirmPicture(): void {
+    if (!this.discovering() || !this.active) return;
+    this.confirmed = true;
+    this.stopDiscovery();
   }
 
   private nextSequence(): number {
@@ -427,63 +602,89 @@ export class UdpTransport implements Transport {
     if (!this.ready()) return false;
     if (!reliable) {
       this.move = message;
+      this.flushMove();
       return true;
     }
-    this.move = '';
     const payload = utf8(message);
     if (this.commands.length >= (release ? 56 : 40) || payload.length > 1150) return false;
+    this.move = '';
     const seq = this.nextSequence();
     this.commands.push(new Command(controlPacket(this.tag, this.sid, seq, true, payload), seq));
     this.pumpCommands(clock());
     return true;
   }
 
+  private flushMove(): void {
+    const peer = this.active?.endpoint;
+    if (!this.ready() || !peer || !this.move || this.moveSending || this.commands.length > 0) return;
+    const message = this.move;
+    this.move = '';
+    this.moveSending = true;
+    this.sendTo(controlPacket(this.tag, this.sid, this.nextSequence(), false, utf8(message)), peer).finally(() => {
+      this.moveSending = false;
+      this.pumpCommands(clock());
+      this.flushMove();
+    });
+  }
+
   private pumpCommands(now: number): void {
     const command = this.commands[0];
-    if (!command || !this.peer || now - command.sentAt < Math.max(35, this.rtt * 1.5)) return;
+    const peer = this.active?.endpoint;
+    if (!this.alive || !command || !peer || this.moveSending || now - command.sentAt < Math.max(35, this.rtt * 1.5)) return;
     if (command.attempts >= 4) {
       if (!this.closing) this.events.failed();
       return;
     }
     ++command.attempts;
     command.sentAt = now;
-    this.sendTo(command.bytes, this.peer);
+    this.sendTo(command.bytes, peer);
   }
 
   keyframe(): void {
     const now = clock();
-    if (this.peer && now - this.lastKeyRequest >= 250) {
+    const peer = this.active?.endpoint;
+    if (peer && now - this.lastKeyRequest >= 250) {
       this.lastKeyRequest = now;
-      this.sendTo(sessionPacket(PLI, this.tag, this.sid), this.peer);
+      this.sendTo(sessionPacket(PLI, this.tag, this.sid), peer);
     }
   }
 
-  ready(): boolean { return this.alive && !this.closing && this.peer !== undefined; }
-  label(): string { return this.peer?.kind === 'lan' ? 'UDP P2P · 局域网' : 'UDP P2P · 跨网'; }
+  ready(): boolean { return this.alive && !this.closing && this.confirmed; }
+  label(): string {
+    const kind = this.active?.endpoint.kind;
+    return kind === 'lan' ? 'UDP P2P · 局域网' : (kind === 'ipv6' ? 'UDP P2P · IPv6' : 'UDP P2P · 跨网');
+  }
 
   async close(): Promise<void> {
     if (!this.alive || this.closing) return;
     this.closing = true;
-    for (const request of this.requests) request.destroy();
-    this.requests.clear();
-    const peer = this.peer;
+    this.move = '';
+    this.stopDiscovery();
+    const peer = this.active?.endpoint;
     if (peer) {
       const until = clock() + 350;
       while (this.commands.length > 0 && clock() < until) {
         this.pumpCommands(clock());
         await delay(16);
       }
-      await this.sendTo(sessionPacket(BYE, this.tag, this.sid), peer);
+      await Promise.race([this.sendTo(sessionPacket(BYE, this.tag, this.sid), peer), delay(100)]);
     }
     this.alive = false;
     this.frames.reset();
-    if (this.bound) await this.udp.close().catch(() => {});
+    await Promise.all([this.closeSocket(this.v4), this.closeSocket(this.v6)]);
+  }
+
+  private async closeSocket(channel: Datagram | undefined): Promise<void> {
+    if (!channel?.bound) return;
+    channel.bound = false;
+    await Promise.race([channel.udp.close().catch(() => {}), delay(200)]);
   }
 
   private async sendTo(bytes: Uint8Array, ep: Endpoint): Promise<void> {
-    if (!this.alive || !this.bound) return;
+    const channel = ep.kind === 'ipv6' ? this.v6 : this.v4;
+    if (!this.alive || !channel?.bound) return;
     try {
-      await this.udp.send({ data: bytes.buffer, address: { address: ep.ip, family: 1, port: ep.port } });
+      await channel.udp.send({ data: bytes.buffer, address: { address: ep.ip, family: channel.family, port: ep.port } });
     } catch (_) { /* A dropped datagram is handled by the probe or control retry deadline. */ }
   }
 }
